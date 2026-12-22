@@ -57,6 +57,9 @@ public final class SceneRenderer {
         Minecraft mc = Minecraft.getInstance();
         LevelRenderState state = mc.gameRenderer.gameRenderState().levelRenderState;
         collecting = new SubmitNodeStorage();
+        // Same phase layout as the level's storage, which LevelRenderer sets from this frame's state:
+        // with Improved Transparency each order has 5 phases instead of 14, and append copies them by index.
+        collecting.setUseImprovedTransparency(mc.gameRenderer.useImprovedTransparency());
         try {
             beginLevel(mc.gameRenderer.mainCamera(), state.cameraRenderState.viewRotationMatrix, state.cameraRenderState.projectionMatrix);
             render();
@@ -66,18 +69,49 @@ public final class SceneRenderer {
         }
     }
 
+    /**
+     * With Improved Transparency, scene geometry whose render type has no OIT pipelines goes to this order's solid phase:
+     * the solid pass draws the orders in turn, so it comes after everything opaque, as translucent geometry does without it.
+     */
+    private static final int CLASSIC_BLEND_ORDER = Integer.MAX_VALUE;
+    private static boolean layoutMismatchLogged;
+
     @SuppressWarnings("unchecked")
     public static void append(LevelRenderState state, SubmitNodeStorage world) {
         SubmitNodeStorage scene = ((SceneFrameAccess) state).cinematic$getScene();
         if (scene == null) return;
         scene.getSubmitsPerOrder().forEach((order, source) -> {
             var target = world.order(order);
+            if (source.allPhases().size() != target.allPhases().size()) {
+                // the layouts no longer match: skip this frame's scene geometry rather than file it into the wrong phases or crash
+                if (!layoutMismatchLogged) {
+                    layoutMismatchLogged = true;
+                    dev.dyslexic.cinematic.Cinematic.LOGGER.warn("Scene phases ({}) do not match the level's ({}); skipping scene geometry",
+                            source.allPhases().size(), target.allPhases().size());
+                }
+                return;
+            }
             for (int i = 0; i < source.allPhases().size(); i++) {
+                FeatureRenderPhase<?> from = source.allPhases().get(i);
                 FeatureRenderPhase<SubmitNode> phase = (FeatureRenderPhase<SubmitNode>) target.allPhases().get(i);
-                source.allPhases().get(i).sortInto((node, ordered) -> phase.submit(node));
+                if (from == source.oitTranslucent) {
+                    // drawn with each render type's OIT pipelines: the scene's own render types and plain lines have none
+                    from.sortInto((node, ordered) -> (hasOitPipelines(node) ? phase : world.order(CLASSIC_BLEND_ORDER).solid).submit(node));
+                } else {
+                    from.sortInto((node, ordered) -> phase.submit(node));
+                }
             }
         });
         ((SceneFrameAccess) state).cinematic$setScene(null);
+    }
+
+    /** Whether Improved Transparency can draw this submit; only the render types the scene draws with are checked. */
+    private static boolean hasOitPipelines(SubmitNode node) {
+        net.minecraft.client.renderer.rendertype.RenderType type =
+                node instanceof net.minecraft.client.renderer.feature.CustomFeatureRenderer.Submit custom ? custom.renderType()
+                : node instanceof net.minecraft.client.renderer.feature.ShapeOutlineFeatureRenderer.Submit outline ? outline.renderType()
+                : null;
+        return type == null || type.state.oitPipelineSet != null;
     }
 
     private static void render() {
